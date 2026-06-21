@@ -7,7 +7,7 @@ TESMART_PORT=${TESMART_PORT:-5000}
 TESMART_CONFIG=${TESMART_CONFIG:-./config.sh}
 
 usage() {
-  echo "Usage: $(basename "$0") ACTION [ARGS]"
+  echo "Usage: ${0##*/} ACTION [ARGS]"
   echo -e "\nAvailable ACTIONS:"
   echo "  g,   get-input               Get current input ID"
   echo "  s,   switch-input <n>        Set the current input ID"
@@ -23,57 +23,36 @@ usage() {
   echo
 }
 
-resolve_host() {
-  dig +short "$1" | head -n 1
-}
-
 _nc() {
-  local timeout=1
+  local host="$1" port="$2"
+  local timeout=0.3
 
-  if command -v ncat > /dev/null
+  # Pure-bash TCP via /dev/tcp — no external netcat required.
+  if ! exec 3<>"/dev/tcp/${host}/${port}"
   then
-    if [[ -n "$DEBUG" ]]
-    then
-      {
-        echo "ncat detected"
-        echo "Invoking \$ nc -n -w $timeout $*"
-      } >&2
-    fi
-    nc -4 -n -w "$timeout" "$@"
-  elif nc -h 2>&1 | grep -qi "OpenBSD netcat"
-  then
-    if [[ -n "$DEBUG" ]]
-    then
-      {
-        echo "OpenBSD netcat detected."
-        echo "Invoking \$ nc -4 -n -N -w $timeout $*"
-      } >&2
-    fi
-    nc -4 -n -w "$timeout" "$@"
-  elif nc -h 2>&1 | grep -q BusyBox
-  then
-    if [[ -n "$DEBUG" ]]
-    then
-      {
-        echo "BusyBox netcat detected."
-        echo "Invoking \$ nc -n -w $timeout $*"
-      } >&2
-    fi
-    nc -n -w "$timeout" "$@"
-  elif nc -h 2>&1 | grep -qi "GNU netcat"
-  then
-    {
-      echo "Sorry, GNU netcat is not supported."
-      echo "Please install openbsd-netcat or ncat"
-    } >&2
-    return 2
-  else
-    {
-      echo "No netcat tool found"
-      echo "Please install openbsd-netcat or ncat"
-    } >&2
+    echo "❌ Unable to connect to ${host}:${port}" >&2
     return 2
   fi
+
+  if [[ -n "$DEBUG" ]]
+  then
+    echo "Connected to ${host}:${port} via /dev/tcp" >&2
+  fi
+
+  # Send everything on stdin to the socket.
+  cat >&3
+
+  # Read the reply byte-by-byte, returning as soon as the device stays
+  # silent for $timeout seconds. LC_ALL=C + -d '' make this byte-exact
+  # for binary protocol frames (newlines kept, no multibyte folding).
+  local LC_ALL=C buf="" byte
+  while IFS= read -r -d '' -n1 -t "$timeout" byte <&3
+  do
+    buf+="$byte"
+  done
+  printf '%s' "$buf"
+
+  exec 3>&- 3<&-
 }
 
 send_cmd() {
@@ -82,15 +61,7 @@ send_cmd() {
     echo "Sending \"$*\" to $TESMART_HOST:$TESMART_PORT" >&2
   fi
 
-  local host_ip="$TESMART_HOST"
-
-  # Check if the host is an IP address, if not: resolve it
-  if ! valid_ip "$TESMART_HOST"
-  then
-    host_ip="$(resolve_host "$TESMART_HOST")"
-  fi
-
-  echo -ne "$@" | _nc "$host_ip" "$TESMART_PORT"
+  echo -ne "$@" | _nc "$TESMART_HOST" "$TESMART_PORT"
 }
 
 send_cmd_retry() {
@@ -129,8 +100,8 @@ send_cmd_retry() {
     if [[ -n "$DEBUG" ]]
     then
       {
-        echo "Raw output: $(cat -vE <<< "$res")"
-        echo "Printable output: \"$(tr -dc '[:print:]' <<< "$res" | cat -vE)\""
+        echo "Raw output: $(sed -n l <<< "$res")"
+        echo "Printable output: \"$(tr -dc '[:print:]' <<< "$res" | sed -n l)\""
       } >&2
     fi
 
@@ -144,12 +115,12 @@ send_cmd_retry() {
           continue
         fi
 
-        if [[ -n "$expected" ]] && ! grep -q "$expected" <<< "$printable"
+        if [[ -n "$expected" ]] && [[ "$printable" != *"$expected"* ]]
         then
           continue
         fi
       else
-        if [[ -n "$expected" ]] && ! hexdump -C <<< "$res" | grep -q "$expected"
+        if [[ -n "$expected" ]] && [[ "$(hexdump -C <<< "$res")" != *"$expected"* ]]
         then
           continue
         fi
@@ -198,7 +169,9 @@ get_input_aliases() {
 }
 
 get_main_input_alias(){
-  get_input_aliases "$1" | awk '{ print $1 }'
+  local first _
+  read -r first _ <<< "$(get_input_aliases "$1")"
+  echo "$first"
 }
 
 switch_input() {
@@ -261,10 +234,8 @@ get_current_input() {
   esac
 
   res="$(send_cmd_retry -R -e "aa bb 03 11" "\xaa\xbb\x03\x10\x00\xee")"
-  hex="$(echo -en "$res" | hexdump -C | awk '/^00000000/ {print $(NF - 2)}')"
-  # The next line does not get parsed correctly
-  # dec="$(( 16#${hex} ))"
-  dec=$(bc <<< "ibase=16; ${hex}")
+  hex="$(echo -en "$res" | hexdump -v -e '/1 "%02x\n"' | sed -n '5p')"
+  dec=$(printf '%d' "0x${hex}" 2>/dev/null)
 
   if [[ -n "$DEBUG" ]]
   then
@@ -299,8 +270,7 @@ get_current_input() {
 }
 
 sanitize_ip() {
-  sed 's/\.0\{1,2\}/\./g' | \
-    sed 's/^0\{1,2\}//'
+  sed 's/\.0\{1,2\}/\./g; s/^0\{1,2\}//'
 }
 
 get_network_info() {
@@ -308,7 +278,7 @@ get_network_info() {
   local res
 
   res="$(send_cmd_retry -e "${query}:" "${query}?;")"
-  sed -nr "s/${query}:(.+);/\1/p" <<< "$res"
+  LC_ALL=C sed -nr "s/.*${query}:([0-9.]+).*/\1/p" <<< "$res"
 }
 
 get_ip() {
@@ -444,7 +414,7 @@ then
     esac
   done
 
-  TESMART_CONFIG="$(realpath "$TESMART_CONFIG")"
+  TESMART_CONFIG="$(readlink -f -- "$TESMART_CONFIG")"
   if [[ -r "$TESMART_CONFIG" ]]
   then
     if [[ -n "$DEBUG" ]]
